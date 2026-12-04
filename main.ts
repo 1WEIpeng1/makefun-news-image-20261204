@@ -1,14 +1,15 @@
-// News-image entry for make.fun competition news-image-20261204:
+// make.fun news-image entry, competition news-image-20261204:
 // "Sum up 4 December's world news in one image".
 //
-// The program draws one 1024x1024 newspaper front page, procedurally and
-// offline, from code and a font atlas baked into this repository (atlas.bin,
-// glyph bitmaps rendered at build time from system DejaVu fonts). It writes
-// the image to $MAKEFUN_OUTPUT_DIR/entry.png (or /output/entry.png).
-// No network, no secrets, no time or randomness: two runs write the same
-// bytes. Output contract: one PNG, at most 1 MiB, at most 1024x1024 px.
+// This program paints a single 1024x1024 newspaper front page, entirely
+// offline, from the code in this file plus the font atlas shipped beside
+// it (atlas.bin: glyph bitmaps rendered at build time from system DejaVu
+// fonts). It writes the picture to $MAKEFUN_OUTPUT_DIR/entry.png (or
+// /output/entry.png when that variable is unset). No network, no secrets,
+// no clock and no randomness: running it twice writes identical bytes.
+// The picture must be one PNG of at most 1 MiB and 1024x1024 pixels.
 //
-// Six stories from Friday 4 December 2026, as reported that day:
+// Friday 4 December 2026, six stories as reported that day:
 //   1. Tehran vows to break the US naval blockade of the Strait of
 //      Hormuz; Iran's navy says breaking through is under way, and
 //      Tehran warns Gulf oil terminals could be hit (Jerusalem Post,
@@ -31,224 +32,239 @@ import { inflateSync, deflateSync } from 'node:zlib';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const W = 1024;
-const H = 1024;
+const SIZE = 1024;
 
-// ---------------------------------------------------------------- atlas ---
+// ------------------------------------------------------------- font atlas --
 
-// atlas.bin holds a zlib stream:
-//   u32 magic 0x464E5431, u32 nfonts, per font: u8 name_len + name bytes,
-//   u32 nentries, per entry: u32 codepoint, u16 font_idx, u16 size_px,
-//   i16 xoff, i16 yoff, u16 advance, u16 w, u16 h, u32 data_len, data.
-// yoff = pixels from the top of the bitmap down to the text baseline.
-type Glyph = { xoff: number; yoff: number; advance: number; w: number; h: number; px: Buffer };
-const SERIF_BOLD = 0;
-const SANS = 1;
-const SANS_BOLD = 2;
+// atlas.bin is a zlib stream laid out as:
+//   u32 magic 0x464E5431, u32 font count, then per font: u8 name length
+//   plus name bytes, then u32 glyph count, then per glyph: u32 codepoint,
+//   u16 font index, u16 pixel size, i16 x offset, i16 y offset,
+//   u16 advance, u16 width, u16 height, u32 data length, data bytes.
+// The y offset measures from the top of the bitmap down to the baseline.
+interface GlyphInfo {
+  xoff: number;
+  yoff: number;
+  advance: number;
+  w: number;
+  h: number;
+  px: Buffer;
+}
+const F_SERIF_BOLD = 0;
+const F_SANS = 1;
+const F_SANS_BOLD = 2;
 
-function loadAtlas(): Map<string, Glyph> {
+function readAtlas(): Map<string, GlyphInfo> {
   const raw = inflateSync(readFileSync(new URL('./atlas.bin', import.meta.url)));
-  let o = 0;
-  const u32 = (): number => { const v = raw.readUInt32LE(o); o += 4; return v; };
-  const u16 = (): number => { const v = raw.readUInt16LE(o); o += 2; return v; };
-  const i16 = (): number => { const v = raw.readInt16LE(o); o += 2; return v; };
-  if (u32() !== 0x464e5431) throw new Error('atlas: bad magic');
-  const nfonts = u32();
-  for (let i = 0; i < nfonts; i++) {
-    const len = raw[o]; o += 1 + len;
+  let pos = 0;
+  const nextU32 = (): number => { const v = raw.readUInt32LE(pos); pos += 4; return v; };
+  const nextU16 = (): number => { const v = raw.readUInt16LE(pos); pos += 2; return v; };
+  const nextI16 = (): number => { const v = raw.readInt16LE(pos); pos += 2; return v; };
+  if (nextU32() !== 0x464e5431) throw new Error('atlas: bad magic');
+  const fontCount = nextU32();
+  for (let f = 0; f < fontCount; f++) {
+    const nameLen = raw[pos];
+    pos += 1 + nameLen;
   }
-  const n = u32();
-  const map = new Map<string, Glyph>();
-  for (let i = 0; i < n; i++) {
-    const cp = u32();
-    const fi = u16();
-    const size = u16();
-    const xoff = i16();
-    const yoff = i16();
-    const advance = u16();
-    const w = u16();
-    const h = u16();
-    const len = u32();
-    const px = Buffer.from(raw.subarray(o, o + len));
-    o += len;
-    map.set(`${fi}:${size}:${cp}`, { xoff, yoff, advance, w, h, px });
+  const glyphCount = nextU32();
+  const table = new Map<string, GlyphInfo>();
+  for (let i = 0; i < glyphCount; i++) {
+    const codepoint = nextU32();
+    const fontIdx = nextU16();
+    const pixelSize = nextU16();
+    const xoff = nextI16();
+    const yoff = nextI16();
+    const advance = nextU16();
+    const w = nextU16();
+    const h = nextU16();
+    const dataLen = nextU32();
+    const px = Buffer.from(raw.subarray(pos, pos + dataLen));
+    pos += dataLen;
+    table.set(`${fontIdx}:${pixelSize}:${codepoint}`, { xoff, yoff, advance, w, h, px });
   }
-  return map;
+  return table;
 }
 
-const ATLAS = loadAtlas();
+const ATLAS = readAtlas();
 
-function glyph(font: number, size: number, ch: string): Glyph {
-  const cp = ch.codePointAt(0)!;
-  const g = ATLAS.get(`${font}:${size}:${cp}`);
-  if (!g) throw new Error(`atlas: missing glyph U+${cp.toString(16)} font ${font} size ${size}`);
-  return g;
+function getGlyph(font: number, size: number, ch: string): GlyphInfo {
+  const cp = ch.codePointAt(0) as number;
+  const found = ATLAS.get(`${font}:${size}:${cp}`);
+  if (!found) throw new Error(`atlas: no glyph U+${cp.toString(16)} font ${font} size ${size}`);
+  return found;
 }
 
-// ---------------------------------------------------------------- canvas --
+// ------------------------------------------------------------ pixel canvas --
 
-type RGB = [number, number, number];
-const PAPER: RGB = [246, 241, 227];
-const INK: RGB = [25, 23, 19];
-const RED: RGB = [166, 38, 27];
-const NAVY: RGB = [30, 58, 95];
-const MUTED: RGB = [107, 101, 90];
+type Colour = [number, number, number];
+const PAGE_BG: Colour = [246, 241, 227];
+const INK_COL: Colour = [25, 23, 19];
+const ACCENT: Colour = [166, 38, 27];
+const GREY_TXT: Colour = [107, 101, 90];
 
-const buf = Buffer.alloc(W * H * 3);
+const pixels = Buffer.alloc(SIZE * SIZE * 3);
 
-function px(x: number, y: number, c: RGB): void {
-  if (x < 0 || y < 0 || x >= W || y >= H) return;
-  const i = (y * W + x) * 3;
-  buf[i] = c[0]; buf[i + 1] = c[1]; buf[i + 2] = c[2];
+function setPx(x: number, y: number, c: Colour): void {
+  if (x < 0 || y < 0 || x >= SIZE || y >= SIZE) return;
+  const idx = (y * SIZE + x) * 3;
+  pixels[idx] = c[0];
+  pixels[idx + 1] = c[1];
+  pixels[idx + 2] = c[2];
 }
 
-function blend(x: number, y: number, c: RGB, a: number): void {
-  if (a <= 0 || x < 0 || y < 0 || x >= W || y >= H) return;
-  if (a >= 255) { px(x, y, c); return; }
-  const i = (y * W + x) * 3;
-  buf[i] = (c[0] * a + buf[i] * (255 - a)) / 255 | 0;
-  buf[i + 1] = (c[1] * a + buf[i + 1] * (255 - a)) / 255 | 0;
-  buf[i + 2] = (c[2] * a + buf[i + 2] * (255 - a)) / 255 | 0;
+function mixPx(x: number, y: number, c: Colour, alpha: number): void {
+  if (alpha <= 0 || x < 0 || y < 0 || x >= SIZE || y >= SIZE) return;
+  if (alpha >= 255) { setPx(x, y, c); return; }
+  const idx = (y * SIZE + x) * 3;
+  pixels[idx] = (c[0] * alpha + pixels[idx] * (255 - alpha)) / 255 | 0;
+  pixels[idx + 1] = (c[1] * alpha + pixels[idx + 1] * (255 - alpha)) / 255 | 0;
+  pixels[idx + 2] = (c[2] * alpha + pixels[idx + 2] * (255 - alpha)) / 255 | 0;
 }
 
-function rect(x: number, y: number, w: number, h: number, c: RGB): void {
-  const x0 = Math.max(0, Math.floor(x));
-  const y0 = Math.max(0, Math.floor(y));
-  const x1 = Math.min(W, Math.ceil(x + w));
-  const y1 = Math.min(H, Math.ceil(y + h));
-  for (let yy = y0; yy < y1; yy++) {
-    let i = (yy * W + x0) * 3;
-    for (let xx = x0; xx < x1; xx++) {
-      buf[i] = c[0]; buf[i + 1] = c[1]; buf[i + 2] = c[2]; i += 3;
+function fillBox(x: number, y: number, w: number, h: number, c: Colour): void {
+  const left = Math.max(0, Math.floor(x));
+  const top = Math.max(0, Math.floor(y));
+  const right = Math.min(SIZE, Math.ceil(x + w));
+  const bottom = Math.min(SIZE, Math.ceil(y + h));
+  for (let yy = top; yy < bottom; yy++) {
+    let idx = (yy * SIZE + left) * 3;
+    for (let xx = left; xx < right; xx++) {
+      pixels[idx] = c[0];
+      pixels[idx + 1] = c[1];
+      pixels[idx + 2] = c[2];
+      idx += 3;
     }
   }
 }
 
-function disc(cx: number, cy: number, r: number, c: RGB): void {
-  const x0 = Math.max(0, Math.floor(cx - r));
-  const x1 = Math.min(W - 1, Math.ceil(cx + r));
-  const y0 = Math.max(0, Math.floor(cy - r));
-  const y1 = Math.min(H - 1, Math.ceil(cy + r));
-  for (let y = y0; y <= y1; y++) {
-    for (let x = x0; x <= x1; x++) {
+function fillDisc(cx: number, cy: number, r: number, c: Colour): void {
+  const left = Math.max(0, Math.floor(cx - r));
+  const right = Math.min(SIZE - 1, Math.ceil(cx + r));
+  const top = Math.max(0, Math.floor(cy - r));
+  const bottom = Math.min(SIZE - 1, Math.ceil(cy + r));
+  for (let y = top; y <= bottom; y++) {
+    for (let x = left; x <= right; x++) {
       const dx = x - cx;
       const dy = y - cy;
-      if (dx * dx + dy * dy <= r * r) px(x, y, c);
+      if (dx * dx + dy * dy <= r * r) setPx(x, y, c);
     }
   }
 }
 
-// Filled polygon (scanline, even-odd). Points are [x, y] pairs.
-function poly(points: Array<[number, number]>, c: RGB): void {
-  let minY = H;
-  let maxY = 0;
-  for (const [, y] of points) { minY = Math.min(minY, Math.floor(y)); maxY = Math.max(maxY, Math.ceil(y)); }
-  minY = Math.max(0, minY);
-  maxY = Math.min(H - 1, maxY);
-  for (let y = minY; y <= maxY; y++) {
-    const xs: number[] = [];
+// Filled polygon by scanline, even-odd rule. Points are [x, y] pairs.
+function fillShape(points: Array<[number, number]>, c: Colour): void {
+  let lowY = SIZE;
+  let highY = 0;
+  for (const [, y] of points) {
+    lowY = Math.min(lowY, Math.floor(y));
+    highY = Math.max(highY, Math.ceil(y));
+  }
+  lowY = Math.max(0, lowY);
+  highY = Math.min(SIZE - 1, highY);
+  for (let y = lowY; y <= highY; y++) {
+    const crossings: number[] = [];
     for (let i = 0; i < points.length; i++) {
       const [x1, y1] = points[i];
       const [x2, y2] = points[(i + 1) % points.length];
       if ((y1 <= y && y2 > y) || (y2 <= y && y1 > y)) {
-        xs.push(x1 + ((y - y1) / (y2 - y1)) * (x2 - x1));
+        crossings.push(x1 + ((y - y1) / (y2 - y1)) * (x2 - x1));
       }
     }
-    xs.sort((a, b) => a - b);
-    for (let k = 0; k + 1 < xs.length; k += 2) {
-      const x0 = Math.max(0, Math.ceil(xs[k]));
-      const x1 = Math.min(W - 1, Math.floor(xs[k + 1]));
-      for (let x = x0; x <= x1; x++) px(x, y, c);
+    crossings.sort((a, b) => a - b);
+    for (let k = 0; k + 1 < crossings.length; k += 2) {
+      const left = Math.max(0, Math.ceil(crossings[k]));
+      const right = Math.min(SIZE - 1, Math.floor(crossings[k + 1]));
+      for (let x = left; x <= right; x++) setPx(x, y, c);
     }
   }
 }
 
-function thickLine(x0: number, y0: number, x1: number, y1: number, w: number, c: RGB): void {
+function strokeLine(x0: number, y0: number, x1: number, y1: number, width: number, c: Colour): void {
   const dx = x1 - x0;
   const dy = y1 - y0;
   const len = Math.hypot(dx, dy);
   const steps = Math.max(1, Math.ceil(len));
-  const r = w / 2;
+  const r = width / 2;
   for (let i = 0; i <= steps; i++) {
-    disc(x0 + (dx * i) / steps, y0 + (dy * i) / steps, r, c);
+    fillDisc(x0 + (dx * i) / steps, y0 + (dy * i) / steps, r, c);
   }
 }
 
-function vgrad(x: number, y: number, w: number, h: number, top: RGB, bottom: RGB): void {
+function shadeDown(x: number, y: number, w: number, h: number, top: Colour, bottom: Colour): void {
   for (let yy = 0; yy < h; yy++) {
     const t = h <= 1 ? 0 : yy / (h - 1);
-    const c: RGB = [
+    const c: Colour = [
       Math.round(top[0] + (bottom[0] - top[0]) * t),
       Math.round(top[1] + (bottom[1] - top[1]) * t),
       Math.round(top[2] + (bottom[2] - top[2]) * t),
     ];
-    rect(x, y + yy, w, 1, c);
+    fillBox(x, y + yy, w, 1, c);
   }
 }
 
-// ------------------------------------------------------------------ text --
+// ------------------------------------------------------------------- type --
 
-function textWidth(text: string, font: number, size: number, ls = 0): number {
+function strWidth(text: string, font: number, size: number, tracking = 0): number {
   let w = 0;
-  for (const ch of text) w += glyph(font, size, ch).advance + ls;
-  return w - (text.length ? ls : 0);
+  for (const ch of text) w += getGlyph(font, size, ch).advance + tracking;
+  return w - (text.length ? tracking : 0);
 }
 
-function drawText(x: number, baselineY: number, text: string, font: number, size: number, c: RGB, ls = 0): number {
-  let cx = x;
+function drawStr(x: number, baselineY: number, text: string, font: number, size: number, c: Colour, tracking = 0): number {
+  let cursor = x;
   for (const ch of text) {
-    const g = glyph(font, size, ch);
-    const gx = Math.round(cx + g.xoff);
+    const g = getGlyph(font, size, ch);
+    const gx = Math.round(cursor + g.xoff);
     const gy = Math.round(baselineY - g.yoff);
     for (let yy = 0; yy < g.h; yy++) {
       for (let xx = 0; xx < g.w; xx++) {
         const a = g.px[yy * g.w + xx];
-        if (a) blend(gx + xx, gy + yy, c, a);
+        if (a) mixPx(gx + xx, gy + yy, c, a);
       }
     }
-    cx += g.advance + ls;
+    cursor += g.advance + tracking;
   }
-  return cx;
+  return cursor;
 }
 
-function drawCentered(baselineY: number, text: string, font: number, size: number, c: RGB, ls = 0): void {
-  drawText(Math.round((W - textWidth(text, font, size, ls)) / 2), baselineY, text, font, size, c, ls);
+function drawCentred(baselineY: number, text: string, font: number, size: number, c: Colour, tracking = 0): void {
+  drawStr(Math.round((SIZE - strWidth(text, font, size, tracking)) / 2), baselineY, text, font, size, c, tracking);
 }
 
-function wrap(text: string, font: number, size: number, maxW: number, ls = 0): string[] {
+function wrapStr(text: string, font: number, size: number, maxW: number, tracking = 0): string[] {
   const words = text.split(' ');
   const lines: string[] = [];
-  let cur = '';
+  let current = '';
   for (const word of words) {
-    const test = cur ? `${cur} ${word}` : word;
-    if (textWidth(test, font, size, ls) <= maxW || !cur) {
-      cur = test;
+    const trial = current ? `${current} ${word}` : word;
+    if (strWidth(trial, font, size, tracking) <= maxW || !current) {
+      current = trial;
     } else {
-      lines.push(cur);
-      cur = word;
+      lines.push(current);
+      current = word;
     }
   }
-  if (cur) lines.push(cur);
+  if (current) lines.push(current);
   return lines;
 }
 
-// Draws a wrapped paragraph starting at (x, topY); returns the y just below
-// the last line. Throws if it would pass maxBottom.
-function para(x: number, topY: number, text: string, font: number, size: number, c: RGB, maxW: number, lh: number, maxBottom: number, ls = 0): number {
-  const lines = wrap(text, font, size, maxW, ls);
+// Sets a wrapped paragraph starting at (x, topY) and returns the y just
+// below the last line. Throws if a line would pass maxBottom.
+function blockText(x: number, topY: number, text: string, font: number, size: number, c: Colour, maxW: number, lineH: number, maxBottom: number, tracking = 0): number {
+  const lines = wrapStr(text, font, size, maxW, tracking);
   let y = topY;
   for (const line of lines) {
     const baseline = y + size;
     if (baseline + Math.ceil(size * 0.25) > maxBottom) {
       throw new Error(`layout overflow: "${line}" past ${maxBottom}`);
     }
-    drawText(x, baseline, line, font, size, c, ls);
-    y += lh;
+    drawStr(x, baseline, line, font, size, c, tracking);
+    y += lineH;
   }
   return y;
 }
 
-// -------------------------------------------------------------------- png --
+// ------------------------------------------------------------------ encode --
 
 const CRC_TABLE: number[] = [];
 for (let n = 0; n < 256; n++) {
@@ -256,317 +272,317 @@ for (let n = 0; n < 256; n++) {
   for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
   CRC_TABLE.push(c >>> 0);
 }
-function crc32(b: Buffer): number {
+function crc32sum(b: Buffer): number {
   let c = 0xffffffff;
-  for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 0xff]! ^ (c >>> 8);
+  for (let i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 0xff] as number ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
-function chunk(type: string, data: Buffer): Buffer {
+function pngChunk(type: string, data: Buffer): Buffer {
   const out = Buffer.alloc(12 + data.length);
   out.writeUInt32BE(data.length, 0);
   out.write(type, 4, 'ascii');
   data.copy(out, 8);
-  out.writeUInt32BE(crc32(Buffer.concat([Buffer.from(type, 'ascii'), data])), 8 + data.length);
+  out.writeUInt32BE(crc32sum(Buffer.concat([Buffer.from(type, 'ascii'), data])), 8 + data.length);
   return out;
 }
-function encodePNG(): Buffer {
+function encodePng(): Buffer {
   const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(W, 0);
-  ihdr.writeUInt32BE(H, 4);
+  ihdr.writeUInt32BE(SIZE, 0);
+  ihdr.writeUInt32BE(SIZE, 4);
   ihdr[8] = 8; // bit depth
   ihdr[9] = 2; // colour type RGB
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
-  const raw = Buffer.alloc(H * (1 + W * 3));
-  for (let y = 0; y < H; y++) {
-    raw[y * (1 + W * 3)] = 0; // filter: none
-    buf.copy(raw, y * (1 + W * 3) + 1, y * W * 3, (y + 1) * W * 3);
+  const raw = Buffer.alloc(SIZE * (1 + SIZE * 3));
+  for (let y = 0; y < SIZE; y++) {
+    raw[y * (1 + SIZE * 3)] = 0; // filter: none
+    pixels.copy(raw, y * (1 + SIZE * 3) + 1, y * SIZE * 3, (y + 1) * SIZE * 3);
   }
   const idat = deflateSync(raw, { level: 9 });
   return Buffer.concat([
     Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    chunk('IHDR', ihdr),
-    chunk('IDAT', idat),
-    chunk('IEND', Buffer.alloc(0)),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', idat),
+    pngChunk('IEND', Buffer.alloc(0)),
   ]);
 }
 
 // ------------------------------------------------------------ illustrations --
 
-// Flat, iconic scenes drawn from rectangles, circles and polygons. Each
-// takes the panel box (x, y, w, h) and paints inside it.
+// Flat, iconic scenes painted from boxes, discs and polygons. Every scene
+// takes its panel box (x, y, w, h) and paints inside it.
 
 // Hero: the Strait of Hormuz at dusk. A tanker crosses the sea while a
 // grey warship holds the blockade line; smoke rises from the tanker.
-function drawHormuz(x: number, y: number, w: number, h: number): void {
-  vgrad(x, y, w, Math.round(h * 0.55), [38, 48, 66], [214, 123, 47]);
-  rect(x, y + Math.round(h * 0.55), w, h - Math.round(h * 0.55), [18, 50, 62]);
+function sceneHormuz(x: number, y: number, w: number, h: number): void {
+  shadeDown(x, y, w, Math.round(h * 0.55), [38, 48, 66], [214, 123, 47]);
+  fillBox(x, y + Math.round(h * 0.55), w, h - Math.round(h * 0.55), [18, 50, 62]);
   // low sun band on the horizon, kept flat and narrow so it reads as sky
-  rect(x, y + Math.round(h * 0.50), w, 6, [247, 201, 72]);
+  fillBox(x, y + Math.round(h * 0.50), w, 6, [247, 201, 72]);
   // sea shimmer lines
   for (let i = 0; i < 5; i++) {
     const yy = y + h * (0.64 + i * 0.06);
-    rect(x + w * (0.06 + i * 0.04), yy, w * (0.28 + i * 0.04), 3, [64, 110, 128]);
+    fillBox(x + w * (0.06 + i * 0.04), yy, w * (0.28 + i * 0.04), 3, [64, 110, 128]);
   }
   // tanker silhouette, left
-  const hx = x + w * 0.06;
-  const hy = y + h * 0.62;
-  poly([[hx, hy], [hx + w * 0.52, hy], [hx + w * 0.48, hy + h * 0.10], [hx + w * 0.03, hy + h * 0.10]], [16, 16, 16]);
-  rect(hx + w * 0.08, hy - h * 0.09, w * 0.14, h * 0.09, [166, 38, 27]); // containers
-  rect(hx + w * 0.24, hy - h * 0.07, w * 0.14, h * 0.07, [216, 164, 60]);
-  rect(hx + w * 0.40, hy - h * 0.12, w * 0.08, h * 0.12, [232, 228, 218]); // bridge tower
-  rect(hx + w * 0.43, hy - h * 0.17, w * 0.02, h * 0.05, [232, 228, 218]);
+  const shipX = x + w * 0.06;
+  const shipY = y + h * 0.62;
+  fillShape([[shipX, shipY], [shipX + w * 0.52, shipY], [shipX + w * 0.48, shipY + h * 0.10], [shipX + w * 0.03, shipY + h * 0.10]], [16, 16, 16]);
+  fillBox(shipX + w * 0.08, shipY - h * 0.09, w * 0.14, h * 0.09, [166, 38, 27]); // containers
+  fillBox(shipX + w * 0.24, shipY - h * 0.07, w * 0.14, h * 0.07, [216, 164, 60]);
+  fillBox(shipX + w * 0.40, shipY - h * 0.12, w * 0.08, h * 0.12, [232, 228, 218]); // bridge tower
+  fillBox(shipX + w * 0.43, shipY - h * 0.17, w * 0.02, h * 0.05, [232, 228, 218]);
   // smoke plume rising from the tanker, one connected column
-  disc(hx + w * 0.30, hy - h * 0.16, h * 0.07, [70, 70, 70]);
-  disc(hx + w * 0.36, hy - h * 0.24, h * 0.08, [88, 88, 88]);
-  disc(hx + w * 0.42, hy - h * 0.31, h * 0.06, [105, 105, 105]);
-  disc(hx + w * 0.46, hy - h * 0.36, h * 0.045, [120, 120, 120]);
+  fillDisc(shipX + w * 0.30, shipY - h * 0.16, h * 0.07, [70, 70, 70]);
+  fillDisc(shipX + w * 0.36, shipY - h * 0.24, h * 0.08, [88, 88, 88]);
+  fillDisc(shipX + w * 0.42, shipY - h * 0.31, h * 0.06, [105, 105, 105]);
+  fillDisc(shipX + w * 0.46, shipY - h * 0.36, h * 0.045, [120, 120, 120]);
   // warship holding the blockade line, right
-  const wx = x + w * 0.62;
-  const wy = y + h * 0.66;
-  poly([[wx, wy], [wx + w * 0.32, wy], [wx + w * 0.29, wy + h * 0.08], [wx + w * 0.02, wy + h * 0.08]], [72, 76, 80]);
-  rect(wx + w * 0.10, wy - h * 0.08, w * 0.10, h * 0.08, [72, 76, 80]);
-  rect(wx + w * 0.22, wy - h * 0.05, w * 0.04, h * 0.05, [72, 76, 80]);
-  thickLine(wx + w * 0.24, wy - h * 0.05, wx + w * 0.24, wy - h * 0.14, 3, [72, 76, 80]);
-  disc(wx + w * 0.24, wy - h * 0.14, 3, [200, 60, 20]); // radar light
+  const warX = x + w * 0.62;
+  const warY = y + h * 0.66;
+  fillShape([[warX, warY], [warX + w * 0.32, warY], [warX + w * 0.29, warY + h * 0.08], [warX + w * 0.02, warY + h * 0.08]], [72, 76, 80]);
+  fillBox(warX + w * 0.10, warY - h * 0.08, w * 0.10, h * 0.08, [72, 76, 80]);
+  fillBox(warX + w * 0.22, warY - h * 0.05, w * 0.04, h * 0.05, [72, 76, 80]);
+  strokeLine(warX + w * 0.24, warY - h * 0.05, warX + w * 0.24, warY - h * 0.14, 3, [72, 76, 80]);
+  fillDisc(warX + w * 0.24, warY - h * 0.14, 3, [200, 60, 20]); // radar light
   // sea mine, lower centre
-  const mx = x + w * 0.55;
-  const my = y + h * 0.86;
+  const mineX = x + w * 0.55;
+  const mineY = y + h * 0.86;
   for (let i = 0; i < 8; i++) {
     const a = (Math.PI * 2 * i) / 8;
-    thickLine(mx, my, mx + Math.cos(a) * 15, my + Math.sin(a) * 15, 3, [10, 10, 10]);
+    strokeLine(mineX, mineY, mineX + Math.cos(a) * 15, mineY + Math.sin(a) * 15, 3, [10, 10, 10]);
   }
-  disc(mx, my, 10, [10, 10, 10]);
+  fillDisc(mineX, mineY, 10, [10, 10, 10]);
 }
 
 // Kim's train home: a green locomotive and cars crossing a bridge at dawn,
 // a red flag flying from the engine.
-function drawTrain(x: number, y: number, w: number, h: number): void {
-  vgrad(x, y, w, h, [198, 214, 224], [232, 228, 214]);
+function sceneTrain(x: number, y: number, w: number, h: number): void {
+  shadeDown(x, y, w, h, [198, 214, 224], [232, 228, 214]);
   // mountains behind
-  poly([[x, y + h * 0.55], [x + w * 0.25, y + h * 0.12], [x + w * 0.52, y + h * 0.55]], [110, 126, 140]);
-  poly([[x + w * 0.20, y + h * 0.24], [x + w * 0.25, y + h * 0.12], [x + w * 0.31, y + h * 0.26]], [255, 255, 255]);
-  poly([[x + w * 0.48, y + h * 0.55], [x + w * 0.72, y + h * 0.08], [x + w * 0.98, y + h * 0.55]], [88, 102, 116]);
-  poly([[x + w * 0.66, y + h * 0.22], [x + w * 0.72, y + h * 0.08], [x + w * 0.79, y + h * 0.24]], [255, 255, 255]);
+  fillShape([[x, y + h * 0.55], [x + w * 0.25, y + h * 0.12], [x + w * 0.52, y + h * 0.55]], [110, 126, 140]);
+  fillShape([[x + w * 0.20, y + h * 0.24], [x + w * 0.25, y + h * 0.12], [x + w * 0.31, y + h * 0.26]], [255, 255, 255]);
+  fillShape([[x + w * 0.48, y + h * 0.55], [x + w * 0.72, y + h * 0.08], [x + w * 0.98, y + h * 0.55]], [88, 102, 116]);
+  fillShape([[x + w * 0.66, y + h * 0.22], [x + w * 0.72, y + h * 0.08], [x + w * 0.79, y + h * 0.24]], [255, 255, 255]);
   // bridge deck and piers
-  rect(x, y + h * 0.62, w, h * 0.06, [90, 82, 72]);
-  rect(x + w * 0.14, y + h * 0.68, w * 0.06, h * 0.32, [90, 82, 72]);
-  rect(x + w * 0.68, y + h * 0.68, w * 0.06, h * 0.32, [90, 82, 72]);
-  // locomotive + two cars, dark green with cream stripe
-  const ty = y + h * 0.38;
-  rect(x + w * 0.10, ty, w * 0.80, h * 0.24, [22, 88, 52]);
-  rect(x + w * 0.10, ty + h * 0.10, w * 0.80, h * 0.04, [240, 232, 200]);
+  fillBox(x, y + h * 0.62, w, h * 0.06, [90, 82, 72]);
+  fillBox(x + w * 0.14, y + h * 0.68, w * 0.06, h * 0.32, [90, 82, 72]);
+  fillBox(x + w * 0.68, y + h * 0.68, w * 0.06, h * 0.32, [90, 82, 72]);
+  // locomotive + two cars, dark green with a cream stripe
+  const trainY = y + h * 0.38;
+  fillBox(x + w * 0.10, trainY, w * 0.80, h * 0.24, [22, 88, 52]);
+  fillBox(x + w * 0.10, trainY + h * 0.10, w * 0.80, h * 0.04, [240, 232, 200]);
   for (let i = 0; i < 6; i++) {
-    rect(x + w * (0.14 + i * 0.12), ty + h * 0.03, w * 0.06, h * 0.06, [200, 220, 230]);
+    fillBox(x + w * (0.14 + i * 0.12), trainY + h * 0.03, w * 0.06, h * 0.06, [200, 220, 230]);
   }
   // engine front and chimney
-  rect(x + w * 0.86, ty - h * 0.06, w * 0.05, h * 0.30, [16, 64, 38]);
-  disc(x + w * 0.885, ty + h * 0.14, h * 0.03, [247, 201, 72]); // headlamp
+  fillBox(x + w * 0.86, trainY - h * 0.06, w * 0.05, h * 0.30, [16, 64, 38]);
+  fillDisc(x + w * 0.885, trainY + h * 0.14, h * 0.03, [247, 201, 72]); // headlamp
   // red flag on the engine
-  thickLine(x + w * 0.885, ty - h * 0.06, x + w * 0.885, ty - h * 0.20, 2, [40, 40, 40]);
-  poly([[x + w * 0.885, ty - h * 0.20], [x + w * 0.885 + 22, ty - h * 0.17], [x + w * 0.885, ty - h * 0.14]], [206, 17, 38]);
+  strokeLine(x + w * 0.885, trainY - h * 0.06, x + w * 0.885, trainY - h * 0.20, 2, [40, 40, 40]);
+  fillShape([[x + w * 0.885, trainY - h * 0.20], [x + w * 0.885 + 22, trainY - h * 0.17], [x + w * 0.885, trainY - h * 0.14]], [206, 17, 38]);
   // wheels
   for (let i = 0; i < 5; i++) {
-    disc(x + w * (0.18 + i * 0.15), y + h * 0.64, 6, [20, 20, 20]);
+    fillDisc(x + w * (0.18 + i * 0.15), y + h * 0.64, 6, [20, 20, 20]);
   }
 }
 
-// A parliament building: white columns, blue stripes and a blue star,
-// for the Israel coalition story.
-function drawParliament(x: number, y: number, w: number, h: number): void {
-  rect(x, y, w, h, [216, 208, 188]);
-  const cx = x + w * 0.5;
-  const base = y + h;
+// A parliament building: white columns, a pediment roof and a small
+// Israeli flag, for the Israel coalition story.
+function sceneParliament(x: number, y: number, w: number, h: number): void {
+  fillBox(x, y, w, h, [216, 208, 188]);
+  const midX = x + w * 0.5;
+  const floorY = y + h;
   // pediment roof
-  poly([[x + w * 0.12, base - h * 0.55], [cx, base - h * 0.82], [x + w * 0.88, base - h * 0.55]], [246, 242, 232]);
-  rect(x + w * 0.12, base - h * 0.55, w * 0.76, h * 0.04, [246, 242, 232]);
+  fillShape([[x + w * 0.12, floorY - h * 0.55], [midX, floorY - h * 0.82], [x + w * 0.88, floorY - h * 0.55]], [246, 242, 232]);
+  fillBox(x + w * 0.12, floorY - h * 0.55, w * 0.76, h * 0.04, [246, 242, 232]);
   // columns
   for (let i = 0; i < 5; i++) {
-    rect(x + w * (0.17 + i * 0.14), base - h * 0.51, w * 0.05, h * 0.45, [250, 248, 240]);
+    fillBox(x + w * (0.17 + i * 0.14), floorY - h * 0.51, w * 0.05, h * 0.45, [250, 248, 240]);
   }
-  rect(x + w * 0.10, base - h * 0.06, w * 0.80, h * 0.06, [198, 190, 174]);
+  fillBox(x + w * 0.10, floorY - h * 0.06, w * 0.80, h * 0.06, [198, 190, 174]);
   // Israeli flag on a pole, right
-  thickLine(x + w * 0.90, y + h * 0.10, x + w * 0.90, y + h * 0.52, 2, [60, 60, 60]);
-  rect(x + w * 0.90, y + h * 0.10, 26, 3, [0, 56, 184]);
-  rect(x + w * 0.90, y + h * 0.10 + 12, 26, 3, [0, 56, 184]);
+  strokeLine(x + w * 0.90, y + h * 0.10, x + w * 0.90, y + h * 0.52, 2, [60, 60, 60]);
+  fillBox(x + w * 0.90, y + h * 0.10, 26, 3, [0, 56, 184]);
+  fillBox(x + w * 0.90, y + h * 0.10 + 12, 26, 3, [0, 56, 184]);
   // Star of David: two triangles
-  const sx = x + w * 0.90 + 13;
-  const sy = y + h * 0.10 + 8;
-  poly([[sx, sy - 5], [sx - 5, sy + 4], [sx + 5, sy + 4]], [0, 56, 184]);
-  poly([[sx, sy + 5], [sx - 5, sy - 4], [sx + 5, sy - 4]], [0, 56, 184]);
+  const starX = x + w * 0.90 + 13;
+  const starY = y + h * 0.10 + 8;
+  fillShape([[starX, starY - 5], [starX - 5, starY + 4], [starX + 5, starY + 4]], [0, 56, 184]);
+  fillShape([[starX, starY + 5], [starX - 5, starY - 4], [starX + 5, starY - 4]], [0, 56, 184]);
 }
 
 // Scales of justice on a courtroom bench, for the ICC trial story.
-function drawScales(x: number, y: number, w: number, h: number): void {
-  rect(x, y, w, h, [226, 219, 202]);
-  const cx = x + w * 0.5;
-  const base = y + h * 0.88;
+function sceneScales(x: number, y: number, w: number, h: number): void {
+  fillBox(x, y, w, h, [226, 219, 202]);
+  const midX = x + w * 0.5;
+  const benchY = y + h * 0.88;
   // bench
-  rect(x + w * 0.08, base, w * 0.84, h * 0.08, [90, 70, 52]);
+  fillBox(x + w * 0.08, benchY, w * 0.84, h * 0.08, [90, 70, 52]);
   // post and crossbar
-  thickLine(cx, y + h * 0.14, cx, base, 5, [166, 38, 27]);
-  thickLine(cx - w * 0.30, y + h * 0.22, cx + w * 0.30, y + h * 0.22, 4, [166, 38, 27]);
-  disc(cx, y + h * 0.12, 6, [166, 38, 27]);
+  strokeLine(midX, y + h * 0.14, midX, benchY, 5, [166, 38, 27]);
+  strokeLine(midX - w * 0.30, y + h * 0.22, midX + w * 0.30, y + h * 0.22, 4, [166, 38, 27]);
+  fillDisc(midX, y + h * 0.12, 6, [166, 38, 27]);
   // left pan
-  const lx = cx - w * 0.30;
-  thickLine(lx, y + h * 0.22, lx - w * 0.08, y + h * 0.48, 2, [120, 112, 96]);
-  thickLine(lx, y + h * 0.22, lx + w * 0.08, y + h * 0.48, 2, [120, 112, 96]);
-  poly([[lx - w * 0.11, y + h * 0.48], [lx + w * 0.11, y + h * 0.48], [lx, y + h * 0.58]], [216, 164, 60]);
+  const leftX = midX - w * 0.30;
+  strokeLine(leftX, y + h * 0.22, leftX - w * 0.08, y + h * 0.48, 2, [120, 112, 96]);
+  strokeLine(leftX, y + h * 0.22, leftX + w * 0.08, y + h * 0.48, 2, [120, 112, 96]);
+  fillShape([[leftX - w * 0.11, y + h * 0.48], [leftX + w * 0.11, y + h * 0.48], [leftX, y + h * 0.58]], [216, 164, 60]);
   // right pan
-  const rx = cx + w * 0.30;
-  thickLine(rx, y + h * 0.22, rx - w * 0.08, y + h * 0.48, 2, [120, 112, 96]);
-  thickLine(rx, y + h * 0.22, rx + w * 0.08, y + h * 0.48, 2, [120, 112, 96]);
-  poly([[rx - w * 0.11, y + h * 0.48], [rx + w * 0.11, y + h * 0.48], [rx, y + h * 0.58]], [216, 164, 60]);
+  const rightX = midX + w * 0.30;
+  strokeLine(rightX, y + h * 0.22, rightX - w * 0.08, y + h * 0.48, 2, [120, 112, 96]);
+  strokeLine(rightX, y + h * 0.22, rightX + w * 0.08, y + h * 0.48, 2, [120, 112, 96]);
+  fillShape([[rightX - w * 0.11, y + h * 0.48], [rightX + w * 0.11, y + h * 0.48], [rightX, y + h * 0.58]], [216, 164, 60]);
 }
 
 // Two flags parting: the UAE flag and the Sudan flag, with a gap between
 // them, for the UAE quitting the Sudan Quad story.
-function drawFlags(x: number, y: number, w: number, h: number): void {
-  rect(x, y, w, h, [237, 231, 216]);
+function sceneFlags(x: number, y: number, w: number, h: number): void {
+  fillBox(x, y, w, h, [237, 231, 216]);
   // desert dunes at the bottom
-  poly([[x, y + h * 0.78], [x + w * 0.30, y + h * 0.62], [x + w * 0.60, y + h * 0.78], [x + w, y + h * 0.66], [x + w, y + h], [x, y + h]], [216, 178, 110]);
+  fillShape([[x, y + h * 0.78], [x + w * 0.30, y + h * 0.62], [x + w * 0.60, y + h * 0.78], [x + w, y + h * 0.66], [x + w, y + h], [x, y + h]], [216, 178, 110]);
   // UAE flag, left
-  const ux = x + w * 0.08;
-  const uy = y + h * 0.14;
-  const fw = w * 0.34;
-  const fh = h * 0.34;
-  rect(ux, uy, fw * 0.25, fh, [200, 16, 46]); // red hoist
-  rect(ux + fw * 0.25, uy, fw * 0.75, fh / 3, [0, 122, 61]); // green
-  rect(ux + fw * 0.25, uy + fh / 3, fw * 0.75, fh / 3, [255, 255, 255]);
-  rect(ux + fw * 0.25, uy + (2 * fh) / 3, fw * 0.75, fh / 3, [0, 0, 0]);
+  const uaeX = x + w * 0.08;
+  const uaeY = y + h * 0.14;
+  const flagW = w * 0.34;
+  const flagH = h * 0.34;
+  fillBox(uaeX, uaeY, flagW * 0.25, flagH, [200, 16, 46]); // red hoist
+  fillBox(uaeX + flagW * 0.25, uaeY, flagW * 0.75, flagH / 3, [0, 122, 61]); // green
+  fillBox(uaeX + flagW * 0.25, uaeY + flagH / 3, flagW * 0.75, flagH / 3, [255, 255, 255]);
+  fillBox(uaeX + flagW * 0.25, uaeY + (2 * flagH) / 3, flagW * 0.75, flagH / 3, [0, 0, 0]);
   // Sudan flag, right
-  const sx = x + w * 0.58;
-  const sy = y + h * 0.14;
-  rect(sx, sy, fw, fh / 3, [215, 0, 0]); // red
-  rect(sx, sy + fh / 3, fw, fh / 3, [255, 255, 255]);
-  rect(sx, sy + (2 * fh) / 3, fw, fh / 3, [0, 0, 0]);
-  poly([[sx, sy], [sx + fw * 0.35, sy + fh / 2], [sx, sy + fh]], [0, 122, 61]); // green triangle
+  const sudX = x + w * 0.58;
+  const sudY = y + h * 0.14;
+  fillBox(sudX, sudY, flagW, flagH / 3, [215, 0, 0]); // red
+  fillBox(sudX, sudY + flagH / 3, flagW, flagH / 3, [255, 255, 255]);
+  fillBox(sudX, sudY + (2 * flagH) / 3, flagW, flagH / 3, [0, 0, 0]);
+  fillShape([[sudX, sudY], [sudX + flagW * 0.35, sudY + flagH / 2], [sudX, sudY + flagH]], [0, 122, 61]); // green triangle
   // the gap: a grey crack between the flags
-  thickLine(x + w * 0.50, y + h * 0.10, x + w * 0.50, y + h * 0.52, 3, [120, 112, 96]);
+  strokeLine(x + w * 0.50, y + h * 0.10, x + w * 0.50, y + h * 0.52, 3, [120, 112, 96]);
 }
 
 // A hot ocean: orange sun over waves and a rising red thermometer,
 // for the record El Nino story.
-function drawElNino(x: number, y: number, w: number, h: number): void {
-  vgrad(x, y, w, h, [250, 220, 160], [214, 123, 47]);
+function sceneElNino(x: number, y: number, w: number, h: number): void {
+  shadeDown(x, y, w, h, [250, 220, 160], [214, 123, 47]);
   // sun with short rays, upper left
-  const sx = x + w * 0.26;
-  const sy = y + h * 0.26;
+  const sunX = x + w * 0.26;
+  const sunY = y + h * 0.26;
   for (let i = 0; i < 8; i++) {
     const a = (Math.PI * 2 * i) / 8;
-    thickLine(sx + Math.cos(a) * h * 0.20, sy + Math.sin(a) * h * 0.20,
-      sx + Math.cos(a) * h * 0.27, sy + Math.sin(a) * h * 0.27, 4, [247, 201, 72]);
+    strokeLine(sunX + Math.cos(a) * h * 0.20, sunY + Math.sin(a) * h * 0.20,
+      sunX + Math.cos(a) * h * 0.27, sunY + Math.sin(a) * h * 0.27, 4, [247, 201, 72]);
   }
-  disc(sx, sy, h * 0.16, [247, 140, 30]);
-  disc(sx, sy, h * 0.11, [255, 200, 80]);
+  fillDisc(sunX, sunY, h * 0.16, [247, 140, 30]);
+  fillDisc(sunX, sunY, h * 0.11, [255, 200, 80]);
   // waves
-  rect(x, y + h * 0.58, w, h * 0.42, [46, 107, 138]);
-  thickLine(x + w * 0.04, y + h * 0.68, x + w * 0.34, y + h * 0.68, 3, [220, 235, 240]);
-  thickLine(x + w * 0.55, y + h * 0.78, x + w * 0.90, y + h * 0.78, 3, [220, 235, 240]);
-  thickLine(x + w * 0.10, y + h * 0.88, x + w * 0.44, y + h * 0.88, 3, [220, 235, 240]);
+  fillBox(x, y + h * 0.58, w, h * 0.42, [46, 107, 138]);
+  strokeLine(x + w * 0.04, y + h * 0.68, x + w * 0.34, y + h * 0.68, 3, [220, 235, 240]);
+  strokeLine(x + w * 0.55, y + h * 0.78, x + w * 0.90, y + h * 0.78, 3, [220, 235, 240]);
+  strokeLine(x + w * 0.10, y + h * 0.88, x + w * 0.44, y + h * 0.88, 3, [220, 235, 240]);
   // thermometer, right
-  const tx = x + w * 0.72;
-  const ty = y + h * 0.16;
-  rect(tx - 5, ty, 10, h * 0.52, [255, 255, 255]);
-  rect(tx - 3, ty + h * 0.14, 6, h * 0.38, [200, 30, 20]);
-  disc(tx, ty + h * 0.52, 13, [255, 255, 255]);
-  disc(tx, ty + h * 0.52, 9, [200, 30, 20]);
+  const thX = x + w * 0.72;
+  const thY = y + h * 0.16;
+  fillBox(thX - 5, thY, 10, h * 0.52, [255, 255, 255]);
+  fillBox(thX - 3, thY + h * 0.14, 6, h * 0.38, [200, 30, 20]);
+  fillDisc(thX, thY + h * 0.52, 13, [255, 255, 255]);
+  fillDisc(thX, thY + h * 0.52, 9, [200, 30, 20]);
   // tick marks
   for (let i = 0; i < 4; i++) {
-    rect(tx + 6, ty + h * (0.06 + i * 0.10), 8, 2, [60, 60, 60]);
+    fillBox(thX + 6, thY + h * (0.06 + i * 0.10), 8, 2, [60, 60, 60]);
   }
 }
 
 // ------------------------------------------------------------------ layout --
 
-const M = 36; // margin
-const CW = W - 2 * M; // 952 content width
+const MARGIN = 36;
+const CONTENT_W = SIZE - 2 * MARGIN; // 952 content width
 
-function storyBlock(
+function story(
   x: number, y: number, w: number, illoH: number,
-  draw: (x: number, y: number, w: number, h: number) => void,
+  paint: (x: number, y: number, w: number, h: number) => void,
   kicker: string, headline: string, body: string,
-  kickerSize: number, headSize: number, headLh: number,
-  bodySize: number, bodyLh: number, maxBottom: number,
+  kickerSize: number, headSize: number, headLineH: number,
+  bodySize: number, bodyLineH: number, maxBottom: number,
 ): number {
-  draw(x, y, w, illoH);
-  let cy = y + illoH + 6 + kickerSize;
-  drawText(x, cy, kicker, SANS_BOLD, kickerSize, RED);
-  cy += 6;
-  cy = para(x, cy, headline, SANS_BOLD, headSize, INK, w, headLh, maxBottom);
-  cy += 2;
-  cy = para(x, cy, body, SANS, bodySize, MUTED, w, bodyLh, maxBottom);
-  return cy;
+  paint(x, y, w, illoH);
+  let cursorY = y + illoH + 6 + kickerSize;
+  drawStr(x, cursorY, kicker, F_SANS_BOLD, kickerSize, ACCENT);
+  cursorY += 6;
+  cursorY = blockText(x, cursorY, headline, F_SANS_BOLD, headSize, INK_COL, w, headLineH, maxBottom);
+  cursorY += 2;
+  cursorY = blockText(x, cursorY, body, F_SANS, bodySize, GREY_TXT, w, bodyLineH, maxBottom);
+  return cursorY;
 }
 
 function main(): void {
-  rect(0, 0, W, H, PAPER);
+  fillBox(0, 0, SIZE, SIZE, PAGE_BG);
 
   // ---- masthead ----
-  rect(M, 24, CW, 3, INK);
-  rect(M, 30, CW, 1, INK);
-  drawCentered(100, 'THE WORLD IN ONE DAY', SERIF_BOLD, 64, INK);
-  drawCentered(136, 'FRIDAY · 4 DECEMBER 2026', SANS_BOLD, 30, INK, 5);
-  rect(M, 150, CW, 1, INK);
-  rect(M, 154, CW, 3, INK);
+  fillBox(MARGIN, 24, CONTENT_W, 3, INK_COL);
+  fillBox(MARGIN, 30, CONTENT_W, 1, INK_COL);
+  drawCentred(100, 'THE WORLD IN ONE DAY', F_SERIF_BOLD, 64, INK_COL);
+  drawCentred(136, 'FRIDAY · 4 DECEMBER 2026', F_SANS_BOLD, 30, INK_COL, 5);
+  fillBox(MARGIN, 150, CONTENT_W, 1, INK_COL);
+  fillBox(MARGIN, 154, CONTENT_W, 3, INK_COL);
 
   // ---- hero: Strait of Hormuz blockade ----
-  const hy = 168;
-  const hh = 318; // hero block height, ends 486
-  drawHormuz(M, hy, 500, hh);
-  const tx = M + 520;
-  const tw = W - M - tx; // 432
-  drawText(tx, hy + 20, 'MIDDLE EAST — WAR AT SEA', SANS_BOLD, 20, RED);
-  let cy = para(tx, hy + 36, 'Tehran vows to break Hormuz blockade',
-    SERIF_BOLD, 46, INK, tw, 52, hy + hh);
-  cy += 10;
-  para(tx, cy, "Iran's navy says breaking through is under way; Tehran warns Gulf terminals could be hit.",
-    SANS, 24, INK, tw, 30, hy + hh);
+  const heroY = 168;
+  const heroH = 318; // hero block height, ends 486
+  sceneHormuz(MARGIN, heroY, 500, heroH);
+  const textX = MARGIN + 520;
+  const textW = SIZE - MARGIN - textX; // 432
+  drawStr(textX, heroY + 20, 'MIDDLE EAST — WAR AT SEA', F_SANS_BOLD, 20, ACCENT);
+  let cursorY = blockText(textX, heroY + 36, 'Tehran vows to break Hormuz blockade',
+    F_SERIF_BOLD, 46, INK_COL, textW, 52, heroY + heroH);
+  cursorY += 10;
+  blockText(textX, cursorY, "Iran's navy says breaking through is under way; Tehran warns Gulf terminals could be hit.",
+    F_SANS, 24, INK_COL, textW, 30, heroY + heroH);
 
   // ---- divider ----
-  rect(M, 502, CW, 1, INK);
+  fillBox(MARGIN, 502, CONTENT_W, 1, INK_COL);
 
   // ---- row 2: Kim's China visit + Israel coalition ----
-  const r2y = 518;
-  const r2b = 760;
-  storyBlock(M, r2y, 466, 90, drawTrain,
+  const row2Y = 518;
+  const row2Bottom = 760;
+  story(MARGIN, row2Y, 466, 90, sceneTrain,
     'ASIA — DIPLOMACY',
     'Kim heads home after first state visit to China',
     'Kim Jong Un and Xi Jinping pledged deeper ties.',
-    18, 28, 32, 22, 25, r2b);
-  storyBlock(M + 486, r2y, 466, 90, drawParliament,
+    18, 28, 32, 22, 25, row2Bottom);
+  story(MARGIN + 486, row2Y, 466, 90, sceneParliament,
     'ISRAEL — POLITICS',
     'Eisenkot nears a government to replace Netanyahu',
     "All six of Bennett's MPs defy him and back Eisenkot before a Dec 6 deadline.",
-    18, 28, 32, 22, 25, r2b);
+    18, 28, 32, 22, 25, row2Bottom);
 
   // ---- row 3: ICC trial + Sudan Quad + El Nino ----
-  const r3y = 772;
-  const r3b = 976;
-  storyBlock(M, r3y, 304, 70, drawScales,
+  const row3Y = 772;
+  const row3Bottom = 976;
+  story(MARGIN, row3Y, 304, 70, sceneScales,
     'JUSTICE — THE HAGUE',
     'Ressa ends testimony in Duterte trial',
-    'The judge praises her integrity as Ressa\'s testimony ends.',
-    17, 24, 29, 18, 22, r3b);
-  storyBlock(M + 324, r3y, 304, 70, drawFlags,
+    "The judge praises her integrity as Ressa's testimony ends.",
+    17, 24, 29, 18, 22, row3Bottom);
+  story(MARGIN + 324, row3Y, 304, 70, sceneFlags,
     'AFRICA — DIPLOMACY',
     'UAE quits the Quad group on Sudan',
     'The UAE cites differences over how to reach peace.',
-    17, 24, 29, 18, 22, r3b);
-  storyBlock(M + 648, r3y, 304, 70, drawElNino,
+    17, 24, 29, 18, 22, row3Bottom);
+  story(MARGIN + 648, row3Y, 304, 70, sceneElNino,
     'CLIMATE — WEATHER',
     'Strongest El Nino ever recorded set to peak',
     'The UN says the record El Nino peaks in December-January.',
-    17, 24, 29, 18, 22, r3b);
+    17, 24, 29, 18, 22, row3Bottom);
 
   // ---- footer ----
-  rect(M, 984, CW, 1, INK);
-  drawCentered(1008, 'Six stories from Friday, 4 December 2026 — as reported that day.', SANS, 18, MUTED);
+  fillBox(MARGIN, 984, CONTENT_W, 1, INK_COL);
+  drawCentred(1008, 'Six stories from Friday, 4 December 2026 — as reported that day.', F_SANS, 18, GREY_TXT);
 
   const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   mkdirSync(outDir, { recursive: true });
-  const png = encodePNG();
+  const png = encodePng();
   writeFileSync(join(outDir, 'entry.png'), png);
   if (png.length > 1048576) throw new Error(`entry.png ${png.length} bytes exceeds 1 MiB`);
   console.log(`wrote entry.png ${png.length} bytes 1024x1024`);
